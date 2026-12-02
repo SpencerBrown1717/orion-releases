@@ -1,0 +1,294 @@
+name: Clean install
+
+# Installs one Orion installer on a fresh GitHub-hosted Mac, the way a person does:
+# download it, check the SHA-256, open the disk image and copy Orion into Applications.
+# Then it runs the app's built-in self-test, opens Orion normally, and saves what the
+# window shows. scripts/walk.mjs is the only file from this repository that runs; it
+# drives the opened window through the debugging port.
+#
+# Give a release tag (drafts work) to check a release before orionai.co links to it,
+# or a download URL such as https://orionai.co/download/harness/mac/ to check what the
+# website serves. With a URL that redirects to a release here, the SHA-256 is checked
+# against that release's SHA256SUMS.txt.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag in this repository (drafts work)
+        required: false
+        type: string
+      url:
+        description: Download URL to use instead of the release file
+        required: false
+        type: string
+      asset:
+        description: Installer file name
+        required: false
+        default: Orion-Mac-AppleSilicon.dmg
+        type: string
+      runner:
+        description: Machine to install on (Intel files need an -intel machine)
+        required: false
+        default: macos-26
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+          - macos-26-intel
+          - macos-15-intel
+
+# Draft release files can only be read with write access.
+permissions:
+  contents: write
+
+concurrency:
+  group: clean-install-${{ inputs.runner }}-${{ inputs.tag }}-${{ inputs.url }}
+  cancel-in-progress: false
+
+jobs:
+  install:
+    name: ${{ inputs.asset }} on ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 25
+    env:
+      TAG: ${{ inputs.tag }}
+      URL: ${{ inputs.url }}
+      ASSET: ${{ inputs.asset }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Get the walk-through script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Describe the machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out"
+          touch "$RUNNER_TEMP/start-marker"
+          {
+            sw_vers
+            echo "arch: $(uname -m)"
+            for tool in docker podman container colima limactl orbctl; do
+              if command -v "$tool" >/dev/null 2>&1; then echo "$tool: $(command -v "$tool")"; else echo "$tool: none"; fi
+            done
+            for app in Docker OrbStack "Podman Desktop"; do
+              if [[ -d "/Applications/$app.app" ]]; then echo "$app.app: installed"; else echo "$app.app: none"; fi
+            done
+            echo "Gatekeeper: $(spctl --status 2>&1)"
+          } | tee "$out/machine.txt"
+          echo "MACHINE=macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)" >> "$GITHUB_ENV"
+
+      - name: Download and check the SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          [[ "$ASSET" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Unexpected file name: $ASSET" >&2; exit 1; }
+          sums=""
+          if [[ -n "$URL" ]]; then
+            [[ "$URL" =~ ^https:// ]] || { echo "Use an https URL" >&2; exit 1; }
+            where=$(curl -fsS -o /dev/null -w '%{redirect_url}' "$URL" || true)
+            echo "The link points at: ${where:-the file itself}"
+            curl -fL --retry 3 --retry-delay 5 -o "$ASSET" "$URL"
+            source="$URL"
+            if [[ -n "$TAG" ]]; then
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O SHA256SUMS.txt && sums=SHA256SUMS.txt || true
+            elif [[ "$where" == https://github.com/*/releases/download/*/* ]]; then
+              curl -fsSL --retry 3 -o SHA256SUMS.txt "${where%/*}/SHA256SUMS.txt" && sums=SHA256SUMS.txt || true
+            fi
+          elif [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v[0-9A-Za-z.+-]+$ ]] || { echo "Not a release tag: $TAG" >&2; exit 1; }
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$ASSET" -O "$ASSET"
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O SHA256SUMS.txt && sums=SHA256SUMS.txt || true
+            source="release $TAG"
+          else
+            echo "Give a release tag or a download URL." >&2
+            exit 1
+          fi
+          actual=$(shasum -a 256 "$ASSET" | awk '{ print $1 }')
+          echo "downloaded: $(stat -f %z "$ASSET") bytes, SHA-256 $actual"
+          if [[ -n "$sums" ]]; then
+            expected=$(awk -v f="$ASSET" '{ n = $2; sub(/^\*/, "", n); if (n == f) print $1 }' "$sums")
+            echo "published:  ${expected:-not listed in SHA256SUMS.txt}"
+            [[ -n "$expected" && "$expected" == "$actual" ]] || { echo "The SHA-256 does not match." >&2; exit 1; }
+            check="matches SHA256SUMS.txt"
+          else
+            check="no SHA256SUMS.txt to compare with"
+          fi
+          {
+            echo "SOURCE=$source"
+            echo "SHA256=$actual"
+            echo "SHA_CHECK=$check"
+          } >> "$GITHUB_ENV"
+
+      - name: Open the disk image and copy Orion into Applications
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          image="$RUNNER_TEMP/image"
+          mkdir -p "$image"
+          hdiutil verify -quiet "$RUNNER_TEMP/$ASSET"
+          hdiutil attach -readonly -nobrowse -quiet -mountpoint "$image" "$RUNNER_TEMP/$ASSET"
+          ls -la "$image" | tee "$out/image-contents.txt"
+          bundles=("$image"/*.app)
+          [[ ${#bundles[@]} -eq 1 && -d "${bundles[0]}" ]] || { echo "Expected one app in the disk image." >&2; exit 1; }
+          name=$(basename "${bundles[0]}")
+          [[ "$name" == Orion.app ]] || echo "::warning::The disk image holds $name, not Orion.app"
+          # The same as dragging the app into Applications.
+          ditto "${bundles[0]}" /Applications/Orion.app
+          hdiutil detach -quiet "$image"
+          plist=/Applications/Orion.app/Contents/Info.plist
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")
+          archs=$(lipo -archs "/Applications/Orion.app/Contents/MacOS/$exe")
+          {
+            echo "APP_NAME=$name"
+            echo "APP_EXE=$exe"
+            echo "APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+            echo "BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
+            echo "MIN_MACOS=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist" 2>/dev/null || echo 'not set')"
+            echo "APP_ARCHS=$archs"
+          } >> "$GITHUB_ENV"
+          echo "executable $exe, architectures $archs"
+          [[ " $archs " == *" $(uname -m) "* ]] || { echo "Orion is built for $archs, but this Mac is $(uname -m)." >&2; exit 1; }
+
+      - name: Check the signature (report only)
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/out"
+          codesign -dv --verbose=2 /Applications/Orion.app > "$out/codesign.txt" 2>&1
+          codesign --verify --deep --strict --verbose=2 /Applications/Orion.app >> "$out/codesign.txt" 2>&1
+          echo "verify exit: $?" >> "$out/codesign.txt"
+          cat "$out/codesign.txt"
+          if grep -q '^Authority=Developer ID Application' "$out/codesign.txt"; then signer="Developer ID"
+          elif grep -q 'Signature=adhoc' "$out/codesign.txt"; then signer="ad hoc (no Developer ID)"
+          else signer="unknown, see codesign.txt"; fi
+          echo "SIGNATURE=$signer" >> "$GITHUB_ENV"
+
+      - name: Ask Gatekeeper about a downloaded copy (report only)
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/out"
+          copy="$RUNNER_TEMP/quarantine/Orion.app"
+          mkdir -p "$(dirname "$copy")"
+          ditto /Applications/Orion.app "$copy"
+          # Mark the copy the way a browser marks a download.
+          xattr -w com.apple.quarantine "0081;$(printf '%x' "$(date +%s)");Safari;$(uuidgen)" "$copy"
+          spctl --assess --type execute -vv "$copy" > "$out/gatekeeper.txt" 2>&1
+          status=$?
+          echo "spctl exit: $status" >> "$out/gatekeeper.txt"
+          cat "$out/gatekeeper.txt"
+          if [[ $status -eq 0 ]]; then verdict="accepted"; else verdict="rejected"; fi
+          echo "GATEKEEPER=$verdict: $(head -1 "$out/gatekeeper.txt" | sed 's/^.*: //')" >> "$GITHUB_ENV"
+          rm -rf "$RUNNER_TEMP/quarantine"
+
+      - name: Run the built-in self-test
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/out"
+          perl -e 'alarm shift; exec @ARGV' 180 "/Applications/Orion.app/Contents/MacOS/$APP_EXE" --smoke-test > "$out/smoke.log" 2>&1
+          status=$?
+          cat "$out/smoke.log"
+          echo "SMOKE_EXIT=$status" >> "$GITHUB_ENV"
+          [[ $status -eq 0 ]] || echo "::error::The self-test ended with $status"
+          # Stop any helper the self-test left behind.
+          pkill -f "/Applications/Orion.app/Contents/" || true
+          sleep 2
+
+      - name: Set up Node for the walk-through
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Open Orion normally and walk through it
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/out"
+          open -n /Applications/Orion.app --args --remote-debugging-port=9222 > "$out/open.txt" 2>&1
+          echo "open exit: $?" >> "$out/open.txt"
+          sleep 15
+          screencapture -x "$out/screen-1-after-open.png"
+          pid=$(pgrep -f "/Applications/Orion.app/Contents/MacOS/$APP_EXE" | head -1)
+          if [[ -n "$pid" ]]; then alive="yes (pid $pid)"; else alive="no"; fi
+          echo "Running 15 s after opening: $alive" | tee -a "$out/open.txt"
+          echo "ALIVE=$alive" >> "$GITHUB_ENV"
+          perl -e 'alarm shift; exec @ARGV' 120 node scripts/walk.mjs "$out" 9222 > "$out/walk.log" 2>&1
+          walk=$?
+          cat "$out/walk.log"
+          echo "WALK_EXIT=$walk" >> "$GITHUB_ENV"
+          screencapture -x "$out/screen-2-after-walk.png"
+          if pgrep -f "/Applications/Orion.app/Contents/MacOS/$APP_EXE" >/dev/null; then still="yes"; else still="no"; fi
+          echo "STILL_RUNNING=$still" >> "$GITHUB_ENV"
+          osascript -e "tell application id \"$BUNDLE_ID\" to quit" >> "$out/open.txt" 2>&1
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pgrep -f "/Applications/Orion.app/Contents/MacOS/$APP_EXE" >/dev/null || break
+            sleep 1
+          done
+          pid=$(pgrep -f "/Applications/Orion.app/Contents/MacOS/$APP_EXE" | head -1)
+          if [[ -n "$pid" ]]; then
+            echo "Orion did not quit in 10 s; stopping pid $pid" | tee -a "$out/open.txt"
+            kill "$pid" || true
+            echo "QUIT=did not quit when asked" >> "$GITHUB_ENV"
+          else
+            echo "QUIT=quit when asked" >> "$GITHUB_ENV"
+          fi
+
+      - name: Collect crash reports
+        if: always()
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out/crash-reports"
+          find "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -type f -newer "$RUNNER_TEMP/start-marker" 2>/dev/null \
+            | tee "$out/crash-reports.txt" | while read -r report; do cp "$report" "$out/crash-reports/" 2>/dev/null || true; done
+          count=$(wc -l < "$out/crash-reports.txt" | tr -d ' ')
+          echo "CRASHES=$count" >> "$GITHUB_ENV"
+
+      - name: Save screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clean-install-${{ inputs.runner }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+
+      - name: Write the result
+        if: always()
+        shell: bash
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          {
+            echo "### $ASSET on ${MACHINE:-not reached}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Downloaded from | ${SOURCE:-not reached} |"
+            echo "| SHA-256 | ${SHA256:-not reached} (${SHA_CHECK:-not checked}) |"
+            echo "| App | ${APP_NAME:-not reached} ${APP_VERSION:-} (${BUNDLE_ID:-}), ${APP_ARCHS:-}, needs macOS ${MIN_MACOS:-?} |"
+            echo "| Signature | ${SIGNATURE:-not reached} |"
+            echo "| Gatekeeper on a downloaded copy | ${GATEKEEPER:-not reached} |"
+            echo "| Self-test exit | ${SMOKE_EXIT:-not reached} |"
+            echo "| Running 15 s after opening | ${ALIVE:-not reached} |"
+            echo "| Walk-through exit | ${WALK_EXIT:-not reached} |"
+            echo "| Quit | ${QUIT:-not reached} |"
+            echo "| New crash reports | ${CRASHES:-not counted} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$RUNNER_TEMP/out/walk.json" ]]; then
+            echo; echo '```json'; cat "$RUNNER_TEMP/out/walk.json"; echo '```'
+          fi >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Decide
+        shell: bash
+        run: |
+          failed=0
+          [[ "${SMOKE_EXIT:-x}" == 0 ]] || { echo "::error::Self-test did not pass (exit ${SMOKE_EXIT:-not run})"; failed=1; }
+          [[ "${ALIVE:-no}" == yes* ]] || { echo "::error::Orion was not running 15 s after opening"; failed=1; }
+          [[ "${WALK_EXIT:-x}" == 0 ]] || { echo "::error::The walk-through found a problem (exit ${WALK_EXIT:-not run})"; failed=1; }
+          [[ "${CRASHES:-0}" == 0 ]] || { echo "::error::New crash reports appeared"; failed=1; }
+          exit $failed
