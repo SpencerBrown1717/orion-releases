@@ -160,6 +160,8 @@ jobs:
       - name: Check the signature (report only)
         shell: bash
         run: |
+          # Record failures instead of stopping: GitHub runs bash with -e.
+          set +e
           out="$RUNNER_TEMP/out"
           codesign -dv --verbose=2 /Applications/Orion.app > "$out/codesign.txt" 2>&1
           codesign --verify --deep --strict --verbose=2 /Applications/Orion.app >> "$out/codesign.txt" 2>&1
@@ -173,6 +175,8 @@ jobs:
       - name: Ask Gatekeeper about a downloaded copy (report only)
         shell: bash
         run: |
+          # Record failures instead of stopping: GitHub runs bash with -e.
+          set +e
           out="$RUNNER_TEMP/out"
           copy="$RUNNER_TEMP/quarantine/Orion.app"
           mkdir -p "$(dirname "$copy")"
@@ -190,6 +194,8 @@ jobs:
       - name: Run the built-in self-test
         shell: bash
         run: |
+          # Record failures instead of stopping: GitHub runs bash with -e.
+          set +e
           out="$RUNNER_TEMP/out"
           perl -e 'alarm shift; exec @ARGV' 180 "/Applications/Orion.app/Contents/MacOS/$APP_EXE" --smoke-test > "$out/smoke.log" 2>&1
           status=$?
@@ -208,6 +214,8 @@ jobs:
       - name: Open Orion normally and walk through it
         shell: bash
         run: |
+          # Record failures instead of stopping: GitHub runs bash with -e.
+          set +e
           out="$RUNNER_TEMP/out"
           open -n /Applications/Orion.app --args --remote-debugging-port=9222 > "$out/open.txt" 2>&1
           echo "open exit: $?" >> "$out/open.txt"
@@ -242,6 +250,8 @@ jobs:
         if: always()
         shell: bash
         run: |
+          # Record failures instead of stopping: GitHub runs bash with -e.
+          set +e
           out="$RUNNER_TEMP/out"
           mkdir -p "$out/crash-reports"
           find "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -type f -newer "$RUNNER_TEMP/start-marker" 2>/dev/null \
@@ -263,6 +273,8 @@ jobs:
         env:
           RESULT: ${{ job.status }}
         run: |
+          # Record failures instead of stopping: GitHub runs bash with -e.
+          set +e
           {
             echo "### $ASSET on ${MACHINE:-not reached}"
             echo
@@ -286,6 +298,7 @@ jobs:
       - name: Decide
         shell: bash
         run: |
+          set +e
           failed=0
           [[ "${SMOKE_EXIT:-x}" == 0 ]] || { echo "::error::Self-test did not pass (exit ${SMOKE_EXIT:-not run})"; failed=1; }
           [[ "${ALIVE:-no}" == yes* ]] || { echo "::error::Orion was not running 15 s after opening"; failed=1; }
