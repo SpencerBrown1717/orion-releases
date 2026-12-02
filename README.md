@@ -8,7 +8,7 @@ Get Orion from [orionai.co](https://orionai.co). The website's download buttons 
 
 | Version | Released | Mac with Apple silicon | Mac with Intel | Windows | Linux |
 |---|---|---|---|---|---|
-| First beta | In preparation | Beta | Soon | Soon | Soon |
+| [0.3.1](https://github.com/SpencerBrown1717/orion-releases/releases/tag/v0.3.1) (beta) | 2026-12-02 | Beta | Beta | Soon | Soon |
 
 Each release lists its files and a `SHA256SUMS.txt`. The Mac file names are `Orion-Mac-AppleSilicon.dmg` and `Orion-Mac-Intel.dmg`.
 
